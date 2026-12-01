@@ -52,3 +52,44 @@ test('deadline cohorts keep pending distinct from no award and omit partial day'
   assert.deepEqual(a.days['2026-11-24'],{awarded:0,review:1,closed:1});
   assert.equal(a.cases.length,3);
 });
+
+const historyFetch=(respond)=>async raw=>{
+  const u=new URL(raw);
+  if(u.pathname.endsWith('/tasks')){
+    const id=Number(u.searchParams.get('chainId'));
+    if(id===4217&&!u.searchParams.has('status'))return Response.json(respond(u.searchParams.get('cursor')));
+    return Response.json({tasks:[],hasMore:false});
+  }
+  if(u.pathname.endsWith('/platform-time-series'))return Response.json([]);
+  if(u.pathname.endsWith('/activity-feed'))return Response.json({items:[]});
+  if(u.pathname.endsWith('/activity-heatmap'))return Response.json({rowKeys:[],colKeys:[],cells:[],maxCount:0});
+  return Response.json({});
+};
+const historyNow=new Date('2026-12-01T22:00:00Z');
+const historyRow=(id,createdAt='2026-11-05T19:43:09Z')=>({id,createdAt,chainId:4217,requester:'0xabc',reward:'100000'});
+test('Tempo history can reach page 18 without dropping the existing cutoff',async()=>{
+  let requests=0;
+  const got=await snapshot(historyFetch(cursor=>{
+    const page=Number(cursor??0)+1;
+    requests++;
+    return {tasks:page===18?[historyRow('in','2026-11-02T00:00:00Z'),historyRow('out','2026-11-01T23:59:59Z')]:[historyRow(String(page))],hasMore:true,nextCursor:String(page)};
+  }),historyNow);
+  const tempo=got.chains[4217];
+  assert.equal(requests,18);
+  assert.equal(tempo.complete,true);
+  assert.equal(tempo.from,'2026-11-02');
+  assert.equal(tempo.days['2026-11-02'].tasksCreated,1);
+  assert.ok(!tempo.days['2026-11-01']);
+});
+test('incomplete history reports missing and cyclic cursors, or a bounded scan',async()=>{
+  for(const [expected,count,respond] of [
+    ['missing cursor',1,()=>undefined],
+    ['repeated cursor',3,cursor=>cursor==='a'?'b':'a'],
+    ['page limit reached',40,cursor=>String(Number(cursor??0)+1)]
+  ]){
+    const got=await snapshot(historyFetch(cursor=>({tasks:[historyRow(cursor??'first')],hasMore:true,nextCursor:respond(cursor)})),historyNow);
+    const tempo=got.chains[4217];
+    assert.equal(tempo.complete,false);
+    assert.deepEqual(tempo.historyIssue,{pages:count,oldest:'2026-11-05T19:43:09.000Z',stopReason:expected});
+  }
+});

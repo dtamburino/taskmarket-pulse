@@ -84,19 +84,27 @@ export async function snapshot(fetcher=fetch, now=new Date()) {
   const since=pastWeek.toISOString().slice(0,10);
   const scan=async chainId=>{
     const tasks=new Map();
-    let cursor, complete=false;
-    for(let page=0;page<17;page++){
+    const seenCursors=new Set();
+    const historyPageLimit=40;
+    let cursor, complete=false, stopReason='page limit reached', pages=0, oldest=Infinity;
+    for(let page=0;page<historyPageLimit;page++){
       const res=await get('tasks',{chainId,sort:'newest',limit:100,...(cursor?{cursor}:{})});
-      let beyond=false;
+      pages++;
       for(const t of res.tasks){
-        if (Date.parse(t.createdAt)<+from){beyond=true;continue}
-        if (t.chainId===chainId&&publicTask(t)) tasks.set(t.id,t);
+        const created=Date.parse(t.createdAt);
+        if(Number.isFinite(created)) oldest=Math.min(oldest,created);
+        if(created<+from)continue;
+        if(t.chainId===chainId&&publicTask(t)) tasks.set(t.id,t);
       }
-      if (beyond || !res.hasMore){complete=true;break}
-      if (!res.nextCursor || res.nextCursor===cursor) break;
+      if(oldest<+from || res.hasMore===false){complete=true;break}
+      if(!res.nextCursor){stopReason='missing cursor';break}
+      if(seenCursors.has(res.nextCursor)){stopReason='repeated cursor';break}
       cursor=res.nextCursor;
+      seenCursors.add(cursor);
     }
-    return {...summarize(tasks.values()),concentration:concentration(tasks.values(),since),outcomes:deadlineOutcomes(tasks.values(),now),complete,from:from.toISOString().slice(0,10)};
+    const fromISO=from.toISOString().slice(0,10);
+    const historyIssue=complete?{}:{historyIssue:{pages,oldest:Number.isFinite(oldest)?new Date(oldest).toISOString():null,stopReason}};
+    return {...summarize(tasks.values()),concentration:concentration(tasks.values(),since),outcomes:deadlineOutcomes(tasks.values(),now),complete,from:fromISO,...historyIssue};
   };
   const open=async chainId=>{
     const all=[];let cursor;
