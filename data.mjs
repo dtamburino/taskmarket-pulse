@@ -107,15 +107,23 @@ export async function snapshot(fetcher=fetch, now=new Date()) {
     return {...summarize(tasks.values()),concentration:concentration(tasks.values(),since),outcomes:deadlineOutcomes(tasks.values(),now),complete,from:fromISO,...historyIssue};
   };
   const open=async chainId=>{
-    const all=[];let cursor;
-    for(let i=0;i<8;i++){
+    const all=[], seenCursors=new Set();
+    const openPageLimit=24;
+    let cursor;
+    const incomplete=(reason,pages)=>Error(
+      `Open-task pagination incomplete for ${chainId}: ${reason} after ${pages} pages; preserve the last deployed snapshot`);
+    for(let pageNumber=1;pageNumber<=openPageLimit;pageNumber++){
       const page=await get('tasks',{chainId,sort:'newest',status:'open',limit:100,...(cursor?{cursor}:{})});
+      if(!Array.isArray(page.tasks))throw incomplete('invalid task list',pageNumber);
       all.push(...page.tasks);
-      if(!page.hasMore)return bountySignal(all,chainId);
-      if(!page.nextCursor || page.nextCursor===cursor)break;
+      if(page.hasMore===false)return bountySignal(all,chainId);
+      if(page.hasMore!==true)throw incomplete('missing pagination flag',pageNumber);
+      if(typeof page.nextCursor!=='string'||!page.nextCursor.trim())throw incomplete('missing cursor',pageNumber);
+      if(seenCursors.has(page.nextCursor))throw incomplete('repeated cursor',pageNumber);
       cursor=page.nextCursor;
+      seenCursors.add(cursor);
     }
-    throw Error('Open-task pagination incomplete for '+chainId);
+    throw incomplete('page limit reached',openPageLimit);
   };
   const [stats,series,breakdowns,heat,feed,coverage,signals]=await Promise.all([
     Promise.all(chains.map(chainId=>get('market/stats',{chainId}))),

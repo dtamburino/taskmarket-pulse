@@ -93,3 +93,59 @@ test('incomplete history reports missing and cyclic cursors, or a bounded scan',
     assert.deepEqual(tempo.historyIssue,{pages:count,oldest:'2026-11-05T19:43:09.000Z',stopReason:expected});
   }
 });
+
+const openPage=(cursor)=>Number(cursor??0)+1;
+const openFetch=(respond)=>async raw=>{
+  const u=new URL(raw);
+  if(u.pathname.endsWith('/tasks')&&u.searchParams.get('chainId')==='4217'&&u.searchParams.get('status')==='open')
+    return Response.json(respond(openPage(u.searchParams.get('cursor'))));
+  return historyFetch(()=>({tasks:[],hasMore:false}))(raw);
+};
+
+test('open Tempo bounties include a ninth page before an explicit terminal flag',async()=>{
+  let last=0;
+  const got=await snapshot(openFetch(page=>{
+    last=page;
+    return {tasks:[{id:'0x'+page.toString(16).padStart(64,'0'),chainId:4217,mode:'bounty',
+      submissionWindowOpen:true,reward:'1000000',submissionCount:0}],hasMore:page<9,nextCursor:String(page)};
+  }),historyNow);
+  assert.equal(last,9);
+  assert.equal(got.signals[4217].count,9);
+});
+
+test('open feed fails closed on unknown completeness, cursor cycles and exhaustion',async()=>{
+  for(const [pattern,respond] of [
+    [/missing pagination flag after 1 pages/,()=>({tasks:[]})],
+    [/missing cursor after 1 pages/,()=>({tasks:[],hasMore:true})],
+    [/repeated cursor after 3 pages/,page=>({tasks:[],hasMore:true,nextCursor:page===2?'2':'1'})],
+    [/page limit reached after 24 pages/,page=>({tasks:[],hasMore:true,nextCursor:String(page)})]
+  ])await assert.rejects(snapshot(openFetch(respond),historyNow),pattern);
+});
+
+test('the build leaves its existing output byte-for-byte intact when open pagination fails',async t=>{
+  const {cp,mkdtemp,mkdir,readFile,rm,writeFile}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {spawnSync}=await import('node:child_process');
+  const dir=await mkdtemp(join(tmpdir(),'pulse-build-test-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  await Promise.all(['build.mjs','data.mjs'].map(name=>cp(new URL(name,import.meta.url),join(dir,name))));
+  await mkdir(join(dir,'dist','api'),{recursive:true});
+  const file=join(dir,'dist','api','snapshot.json');
+  const lastGood=Buffer.from('{"asOf":"last verified build"}\n');
+  await writeFile(file,lastGood);
+  const run=spawnSync(process.execPath,['--input-type=module','--eval',`
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.endsWith('/tasks')){
+        const broken=u.searchParams.get('status')==='open'&&u.searchParams.get('chainId')==='4217';
+        return Response.json({tasks:[],hasMore:broken});
+      }
+      return Response.json({});
+    };
+    await import('./build.mjs');
+  `],{cwd:dir,encoding:'utf8',timeout:10000});
+  assert.equal(run.status,1,run.stderr);
+  assert.match(run.stderr,/Open-task pagination incomplete for 4217: missing cursor/);
+  assert.deepEqual(await readFile(file),lastGood);
+});
