@@ -30,13 +30,16 @@ jobs:
       - id: pages
         uses: actions/configure-pages@v5
       - run: npm test
-      - run: npm run build
+      - id: snapshot
+        run: npm run build
         env:
           SITE_URL: ${{ steps.pages.outputs.base_url }}
       - uses: actions/upload-pages-artifact@v4
+        if: steps.snapshot.outputs.publish == 'true'
         with:
           path: dist
       - name: Wait for Pages artifact indexing
+        if: steps.snapshot.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -50,4 +53,5 @@ jobs:
           echo "Pages artifact did not become visible" >&2
           exit 1
       - uses: actions/deploy-pages@v4
+        if: steps.snapshot.outputs.publish == 'true'
         id: deployment

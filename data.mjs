@@ -66,16 +66,56 @@ export function deadlineOutcomes(tasks, now) {
   cases.sort((a,b)=>a.day.localeCompare(b.day)||a.id.localeCompare(b.id));
   return {from:start.toISOString().slice(0,10),to:midnight.toISOString().slice(0,10),totals,days,cases};
 }
-export async function snapshot(fetcher=fetch, now=new Date()) {
+export class TaskmarketRateLimit extends Error {
+  constructor(path, reason) {
+    super(path+' returned 429: '+reason);
+    this.name='TaskmarketRateLimit';
+  }
+}
+function retryDelay(value,now) {
+  if (value==null) return null;
+  if (/^\d+$/.test(value)) return Number(value)*1000;
+  if (!/^[A-Za-z]{3},/.test(value)) return null;
+  const date=Date.parse(value);
+  return Number.isFinite(date)?Math.max(0,date-now):null;
+}
+export async function snapshot(fetcher=fetch, now=new Date(), {
+  clock=Date.now, sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),
+  spacing=400, log=console.warn,
+}={}) {
   const requested=new Map();
-  const get=async (path,params={})=>{
-    const endpoint='/api/'+path, key=endpoint+(params.chainId?' · '+params.chainId:'');
-    const res=await fetcher(origin+path+'?'+new URLSearchParams(params),{signal:AbortSignal.timeout(9_000),headers:{accept:'application/json'}});
-    if (!res.ok) throw new Error(path+' returned '+res.status);
-    const data=await res.json();
-    const receipt=requested.get(key)??{endpoint,chainId:params.chainId??null,requests:0};
-    receipt.requests++;receipt.fetchedAt=new Date().toISOString();requested.set(key,receipt);
-    return data;
+  const retryBudget=30_000;
+  let tail=Promise.resolve(), nextStart=0, firstThrottle=null, stopped=null;
+  // One public read at a time, paced across both chains and all endpoints.
+  const get=(path,params={})=>{
+    const pending=tail.then(async ()=>{
+      if(stopped)throw stopped;
+      const endpoint='/api/'+path, key=endpoint+(params.chainId?' · '+params.chainId:'');
+      for(let attempt=0;attempt<2;attempt++){
+        const gap=nextStart-clock();
+        if(gap>0)await sleep(gap);
+        nextStart=clock()+spacing;
+        const res=await fetcher(origin+path+'?'+new URLSearchParams(params),{signal:AbortSignal.timeout(9_000),headers:{accept:'application/json'}});
+        if(res.status===429){
+          const observed=clock();
+          firstThrottle??=observed;
+          const delay=Math.max(spacing,retryDelay(res.headers.get('retry-after'),observed)??(1500+Math.floor(Math.random()*500)));
+          await res.body?.cancel();
+          if(attempt===1)throw new TaskmarketRateLimit(path,'retry still rate-limited');
+          if(delay>retryBudget-(observed-firstThrottle))throw new TaskmarketRateLimit(path,'retry delay exceeded the refresh budget');
+          log(`Taskmarket ${endpoint} returned 429; retrying in ${delay}ms`);
+          nextStart=Math.max(nextStart,observed+delay);
+          continue;
+        }
+        if(!res.ok)throw new Error(path+' returned '+res.status);
+        const data=await res.json();
+        const receipt=requested.get(key)??{endpoint,chainId:params.chainId??null,requests:0};
+        receipt.requests++;receipt.fetchedAt=new Date().toISOString();requested.set(key,receipt);
+        return data;
+      }
+    });
+    tail=pending.catch(error=>{stopped??=error});
+    return pending;
   };
   const from=new Date(now);
   from.setUTCHours(0,0,0,0);

@@ -12,7 +12,7 @@ Node.js 22+; no application dependencies or credentials.
 
 ## Deploy
 
-This repository uses GitHub Pages as its public host and scheduled GitHub Actions as its server-side fetch. For a fork, select **GitHub Actions** under Settings → Pages once. After that, `npm run deploy` triggers a fresh publication on the default branch. The workflow also refreshes at four offsets per hour. GitHub may delay a scheduled run; the site shows the last verified fetch time, and a failed fetch does not replace the previous deployment. Pages serves the cached site and JSON together. No browser requests go to Taskmarket's API. The site warns explicitly when the last snapshot is over an hour old.
+This repository uses GitHub Pages as its public host and scheduled GitHub Actions as its server-side fetch. For a fork, select **GitHub Actions** under Settings → Pages once. After that, `npm run deploy` triggers a fresh publication on the default branch. The workflow also refreshes at four offsets per hour. GitHub may delay a scheduled run; the site shows the last verified fetch time, and a failed fetch does not replace the previous deployment. Pages serves the cached site and JSON together. Pulse paces its Taskmarket reads and honors short rate-limit retry delays. If upstream still rate-limits the build, GitHub records a deferred refresh without redeploying; other failures still fail normally. No browser requests go to Taskmarket's API. The site warns explicitly when the last snapshot is over an hour old.
 
 A Cloudflare Worker configuration is also included for installation with `npx wrangler deploy` on an already configured Workers account. The runtime adapter refreshes snapshots on access with a five-minute cache.
 

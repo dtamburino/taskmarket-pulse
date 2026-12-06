@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {summarize,snapshot,concentration,bountySignal,deadlineOutcomes} from './data.mjs';
+import {summarize,snapshot as readSnapshot,TaskmarketRateLimit,concentration,bountySignal,deadlineOutcomes} from './data.mjs';
+const snapshot=(fetcher,now)=>readSnapshot(fetcher,now,{spacing:0});
 test('deduplicates requester addresses per UTC week, converts rewards',()=>{
   const got=summarize([
     {createdAt:'2026-11-22T23:59:59Z',requester:'0xA',reward:'1000001'},
@@ -148,4 +149,80 @@ test('the build leaves its existing output byte-for-byte intact when open pagina
   assert.equal(run.status,1,run.stderr);
   assert.match(run.stderr,/Open-task pagination incomplete for 4217: missing cursor/);
   assert.deepEqual(await readFile(file),lastGood);
+});
+
+test('serializes the API reads and waits for a numeric Retry-After before retrying',async()=>{
+  let tick=1000, inflight=0, max=0;
+  const calls=[];
+  const fixture=historyFetch(()=>({tasks:[],hasMore:false}));
+  const fetcher=async raw=>{
+    calls.push([raw,tick]);
+    max=Math.max(max,++inflight);
+    await Promise.resolve();
+    inflight--;
+    return calls.length===1?new Response('limited',{status:429,headers:{'Retry-After':'3'}}):fixture(raw);
+  };
+  const got=await readSnapshot(fetcher,historyNow,{clock:()=>tick,sleep:async ms=>{tick+=ms},log:()=>{}});
+  assert.equal(max,1);
+  assert.deepEqual(calls[0],[calls[1][0],1000]);
+  assert.equal(calls[1][1],4000);
+  assert.ok(calls.slice(2).every((c,i)=>c[1]-calls[i+1][1]>=400));
+  assert.ok(Object.values(got.chains).every(c=>c.complete));
+});
+
+test('honors a dated Retry-After only within budget and stops queued requests',async()=>{
+  const at=Date.parse('2026-12-06T14:00:00Z');
+  let calls=0;
+  await assert.rejects(readSnapshot(async()=>{
+    calls++;
+    return new Response('limited',{status:429,headers:{'Retry-After':new Date(at+60000).toUTCString()}});
+  },historyNow,{clock:()=>at,sleep:async()=>assert.fail('must not sleep or retry'),log:()=>{}}),
+  {name:'TaskmarketRateLimit',message:/retry delay exceeded/});
+  assert.equal(calls,1);
+});
+
+test('stops on a second 429 and leaves non-429 failures visible',async()=>{
+  for(const code of [429,500]){
+    let tick=0,calls=0;
+    const result=readSnapshot(async()=>{
+      calls++;
+      return new Response('failed',{status:code});
+    },historyNow,{clock:()=>tick,sleep:async ms=>{tick+=ms},log:()=>{}});
+    if(code===429){
+      await assert.rejects(result,TaskmarketRateLimit);
+      assert.equal(calls,2);
+      assert.ok(tick>=1500&&tick<2000);
+    }else{
+      await assert.rejects(result,{name:'Error',message:/returned 500/});
+      assert.equal(calls,1);
+    }
+  }
+});
+
+test('GitHub build skips deploy on 429, preserves last good, and still fails on 500',async t=>{
+  const {cp,mkdtemp,mkdir,readFile,rm,writeFile}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {spawnSync}=await import('node:child_process');
+  const dir=await mkdtemp(join(tmpdir(),'pulse-rate-limit-test-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  await Promise.all(['build.mjs','data.mjs'].map(name=>cp(new URL(name,import.meta.url),join(dir,name))));
+  await mkdir(join(dir,'dist','api'),{recursive:true});
+  const file=join(dir,'dist','api','snapshot.json');
+  const output=join(dir,'output');
+  const summary=join(dir,'summary');
+  const lastGood=Buffer.from('{"asOf":"last complete build"}\n');
+  await writeFile(file,lastGood);
+  for(const status of [429,500]){
+    await writeFile(output,'');
+    const run=spawnSync(process.execPath,['--input-type=module','--eval',`
+      globalThis.fetch=async()=>new Response('upstream failed',{status:${status},headers:{'Retry-After':'3600'}});
+      await import('./build.mjs');
+    `],{cwd:dir,encoding:'utf8',timeout:10000,env:{...process.env,GITHUB_OUTPUT:output,GITHUB_STEP_SUMMARY:summary}});
+    assert.equal(run.status,status===429?0:1,run.stderr);
+    assert.match(run.stderr,status===429?/Last complete snapshot remains live/:/returned 500/);
+    assert.equal(await readFile(output,'utf8'),status===429?'publish=false\n':'');
+    assert.deepEqual(await readFile(file),lastGood);
+  }
+  assert.match(await readFile(summary,'utf8'),/Nothing was deployed/);
 });
